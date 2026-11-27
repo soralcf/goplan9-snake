@@ -32,28 +32,24 @@
 // 未必能作为返回值观察到；本项目不屏蔽 SIGPIPE。
 package term
 
-// Darwin arm64 系统调用号（放进 R16）。
+import "goplan9snake/internal/consts"
+
+// 为本包 go_asm.h（const_Name）转发业务无关的全局系统调用与 errno 常量；
+// 数值真源与平台说明统一维护在 internal/consts。
 const (
-	SYS_EXIT  = 1  // exit(code)
-	SYS_WRITE = 4  // write(fd, buf, n)
-	SYS_IOCTL = 54 // ioctl(fd, req, arg)
+	SYS_EXIT   = consts.SYS_EXIT
+	SYS_WRITE  = consts.SYS_WRITE
+	SYS_IOCTL  = consts.SYS_IOCTL
+	EINTR      = consts.EINTR
+	EIO        = consts.EIO
+	EBADF      = consts.EBADF
+	ENOTTY     = consts.ENOTTY
+	EPIPE      = consts.EPIPE
+	EAGAIN     = consts.EAGAIN
+	TIOCGWINSZ = consts.TIOCGWINSZ
 )
 
-// Darwin errno（失败时 R0 的值；封装函数返回 -errno）。
-const (
-	EINTR  = 4  // 被信号打断；sysWrite 原地重试
-	EIO    = 5  // 通用 I/O 错误；sysWrite 用它表示“写了 0 字节”
-	EBADF  = 9  // fd 无效或不可写
-	ENOTTY = 25 // fd 不是 tty；termSize 据此回退
-	EPIPE  = 32 // 管道读端已关闭
-	EAGAIN = 35 // 非阻塞 fd 暂时不可写
-)
-
-// TIOCGWINSZ 是 ioctl 请求码，不是系统调用号。参数指向 8 字节 winsize：
-// 4 个 uint16，依次为 ws_row、ws_col、ws_xpixel、ws_ypixel。
-const TIOCGWINSZ = 0x40087468
-
-// termSize 失败或读到 0 时的回退尺寸。
+// termSize 失败或读到 0 时的终端业务回退尺寸。
 const (
 	FallbackRows = 24
 	FallbackCols = 80

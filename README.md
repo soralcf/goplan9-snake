@@ -38,12 +38,13 @@
 | 路径 | 汇编文件 | 职责 |
 |---|---|---|
 | `main.go` | — | 唯一入口；M2-07 前调用 `arith.Add(1, 1)`，之后改为 `term.Run()` |
+| `internal/consts/` | — | 业务无关的全局底层常量真源（Darwin 系统调用号、errno、`TIOCGWINSZ` 等） |
 | `internal/arith/` | `arith_arm64.s` | `Add`、`Clamp`、`AbsDiff`、`SumTo` |
 | `internal/grid/` | `grid_arm64.s` | `CellIndex`（二维坐标转一维索引） |
 | `internal/rng/` | `rng_arm64.s` | `Xorshift64`（无状态伪随机数步进） |
 | `internal/mem/` | `mem_arm64.s` | `FillByte`（连续字节填充） |
 | `internal/counter/` | `counter_arm64.s` | `Inc`、`Reset`（包级 `NOPTR` BSS 计数器） |
-| `internal/term/` | `term_darwin_arm64.s` | Darwin 系统调用常量、`sysWrite` 等终端与系统调用封装（M2 进行中） |
+| `internal/term/` | `term_darwin_arm64.s` | 终端回退尺寸、`sysWrite` 等终端与系统调用封装（M2 进行中） |
 | `internal/*/*_test.go` | — | 表驱动测试、Go oracle、随机对拍与边界断言 |
 
 汇编文件命名规则（遵循 Go 构建约束 `<name>_<GOARCH>.s` 与 `<name>_<GOOS>_<GOARCH>.s`）：
