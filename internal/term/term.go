@@ -1,41 +1,39 @@
-// Package term 封装本项目用到的 Darwin/arm64 系统调用、终端尺寸和终端序列。
+// Package term 封装 Darwin/arm64 终端系统调用、窗口尺寸查询与 ANSI 屏幕切换（M2）。
 //
-// # Darwin arm64 系统调用约定
+// # 1. Darwin/arm64 裸系统调用速查（SVC $0x80）
 //
-// 手写汇编直接执行 SVC，约定如下：
+// 本包的底层 I/O 在 term_darwin_arm64.s 中直接通过 SVC 指令陷入 Darwin 内核：
 //
-//	R16   = 系统调用号
-//	R0–R5 = 参数，R0 同时是返回值
-//	SVC $0x80
-//	carry 清空 = 成功，R0 = 返回值
-//	carry 置位 = 失败，R0 = errno
+//	寄存器 / 标志       作用
+//	-----------------  ----------------------------------------------------------
+//	R16                系统调用号（如 const_SYS_WRITE = 4，裸编号，无 0x2000000 偏移）
+//	R0–R5              系统调用第 1～6 个入参（例如 write: R0=fd, R1=buf, R2=count）
+//	SVC $0x80          触发系统调用陷入内核
+//	Carry=0 (BCC/BLO)  调用成功：R0 存放返回值（如本次实际写入的字节数）
+//	Carry=1 (BCS/BHS)  调用失败：R0 存放正数 errno（如 EBADF=9、EAGAIN=35）
 //
-// 要点：
+// # 2. 跨 SVC 的寄存器规划
 //
-//   - Darwin arm64 的系统调用号是 1/4/54 这样的裸值，没有 amd64 的
-//     0x2000000 偏移。核对来源：$GOROOT/src/syscall/zsysnum_darwin_arm64.go、
-//     XNU bsd/kern/syscalls.master。
-//   - 裸 SVC 不经过 runtime 的 entersyscall/exitsyscall。本项目只做
-//     write/ioctl/exit 这类短调用；睡眠走 libc usleep（M2-03），避免裸
-//     poll/select 被 Go 的异步抢占反复打断。
-//   - 返回时只有 R0（个别调用还有 R1）有定义；需要跨 SVC 保存的循环状态
-//     放在 R19–R25。Go ABI 把它们当 scratch，Darwin 内核在返回时恢复。
-//   - 封装统一用“成功返回非负值、失败返回 -errno”的单个 int 形式，不拆成
-//     (n, err) 多返回值；errno 值见下面常量。
-//   - 本项目不读 stdin、也不打开/关闭文件，所以只列 exit/write/ioctl 三个
-//     系统调用号，不引入 SYS_READ、SYS_OPEN、SYS_CLOSE。
+//   - R0（及少数调用的 R1）每次执行 SVC $0x80 后都会被内核改写为返回值或 errno。
+//   - 循环中需要跨多次 SVC 保持不变的变量（如 fd、当前 buf 指针、剩余字节数、原始长度 n），
+//     建议放在 R19–R25：Darwin 内核在 SVC 返回时会原样保留它们，无需每次压栈。
+//   - 永远不要触碰保留寄存器：R18（macOS 平台保留）、R27（汇编器临时寄存器）、
+//     R28（Go 当前协程 g）、R29（栈帧指针 FP）、R30（链接寄存器 LR）。
 //
-// # 错误与 errno
+// # 3. 关联文件与参考文档
 //
-// errno 数值来自 $GOROOT/src/syscall/zerrors_darwin_arm64.go，只列本项目
-// 会用到的值。向已关闭的管道写入时，进程通常先收到 SIGPIPE 而终止，EPIPE
-// 未必能作为返回值观察到；本项目不屏蔽 SIGPIPE。
+//   - 本包汇编实现：term_darwin_arm64.s
+//   - 本包单元测试：term_test.go
+//   - 全局常量真源：[consts]（internal/consts/consts.go）
+//   - 契约与栈布局：docs/2.2-CONTRACTS.md（§4.2–§4.3、§5）
+//   - 设计与探针结论：docs/3.1-DESIGN.md（§1、§9、§10）
+//   - 标准库汇编参考：$GOROOT/src/syscall/asm_darwin_arm64.s
 package term
 
 import "goplan9snake/internal/consts"
 
-// 为本包 go_asm.h（const_Name）转发业务无关的全局系统调用与 errno 常量；
-// 数值真源与平台说明统一维护在 internal/consts。
+// 转发 [consts] 中的底层常量，供编译器生成本包的 go_asm.h（汇编中以 const_SYS_WRITE 等名称访问）。
+// Go 编译器仅为“当前包顶层 const”生成 go_asm.h 宏，不会自动展开被 import 包的常量。
 const (
 	SYS_EXIT   = consts.SYS_EXIT
 	SYS_WRITE  = consts.SYS_WRITE
@@ -49,23 +47,31 @@ const (
 	TIOCGWINSZ = consts.TIOCGWINSZ
 )
 
-// termSize 失败或读到 0 时的终端业务回退尺寸。
+// FallbackRows 与 FallbackCols 是 termSize 在非 tty 或查询失败时的默认终端行列数（80×24）。
 const (
 	FallbackRows = 24
 	FallbackCols = 80
 )
 
-// sysWrite 把 buf 指向的 n 个字节写到 fd，处理短写和 EINTR。
+// sysWrite 将 buf 指向的连续 n 个字节写入文件描述符 fd，内部循环处理短写与 EINTR。
 //
-// 契约（docs/2.2-CONTRACTS.md §4.2）：
+// ABI0 栈帧布局（TEXT ·sysWrite(SB), NOSPLIT, $0-32）：
 //
-//   - n <= 0 返回 0，不解引用 buf；nil + n == 0 合法。
-//   - 成功返回 n。
-//   - 短写时推进 buf、减少剩余，继续写，直到写完或出错。
-//   - EINTR 原地重试，不推进、不减少。
-//   - 其他错误返回 -errno（例如 EBADF → -9），不单独报告已写字节数。
-//   - 单次写返回 0 且仍有剩余时返回 -EIO，避免死循环。
-//   - nil + n > 0 未定义，测试不覆盖。
+//	偏移         参数 / 返回值   类型    宽度与对齐说明
+//	----------  -------------  -----  ------------------------------------
+//	fd+0(FP)    fd             int32  4 字节（偏移 4..7 为指针前的对齐填充）
+//	buf+8(FP)   buf            *byte  8 字节
+//	n+16(FP)    n              int32  4 字节（偏移 20..23 为返回值区前的对齐填充）
+//	ret+24(FP)  返回值          int64  8 字节
 //
-// 实现见 term_darwin_arm64.s。
+// 行为契约（docs/2.2-CONTRACTS.md §4.2）：
+//
+//  1. 入口防御（n <= 0）：直接返回 0，不执行 SVC，也不解引用 buf（buf=nil 且 n<=0 合法）。
+//  2. 正常与短写：若单次 write 写入字节数 k < 剩余字节数 rem，则推进指针（buf += k）、
+//     扣减剩余（rem -= k）继续循环，直到全部写完后返回原始请求总字节数 n。
+//  3. 信号中断（Carry=1 且 R0 == EINTR）：不修改 buf 与 rem，直接跳回循环重试。
+//  4. 其他错误（Carry=1 且 R0 != EINTR）：取负返回 -errno（如 EBADF 返回 -9）。
+//  5. 零字节保护（Carry=0 但 R0 == 0）：仍有剩余字节却写出 0 字节时，返回 -EIO (-5) 防止死循环。
+//
+// 汇编实现见 term_darwin_arm64.s；测试见 term_test.go。
 func sysWrite(fd int32, buf *byte, n int32) int64

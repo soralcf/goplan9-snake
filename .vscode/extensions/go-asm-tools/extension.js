@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 const vscode = require('vscode');
 const tooling = require('./tooling');
@@ -9,6 +10,7 @@ const { instructionSyntax } = require('./instruction-syntax');
 const { renderMarkdown } = require('./markdown');
 
 const selector = { language: 'go.asm', scheme: 'file' };
+const goSelector = { language: 'go', scheme: 'file' };
 const output = vscode.window.createOutputChannel('Go Assembly');
 let warnedMissingAsmfmt = false;
 let warnedMissingGofmt = false;
@@ -771,6 +773,93 @@ class AsmFoldingProvider {
   }
 }
 
+const COMMENT_PATH_RE =
+  /\$GOROOT\/[A-Za-z0-9._/-]+|(?:(?:\.\.?\/)+|(?:docs|internal|scripts)\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.(?:md|s|go|sh|h)\b/g;
+
+function isExistingFile(filePath) {
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveCommentTarget(rawToken, documentPath, workspaceRoot, goroot) {
+  if (rawToken.startsWith('$GOROOT/')) {
+    if (!goroot) {
+      return undefined;
+    }
+    const rel = rawToken.slice('$GOROOT/'.length);
+    const target = path.resolve(goroot, rel);
+    return isExistingFile(target) ? target : undefined;
+  }
+
+  const candidates = [];
+  if (documentPath) {
+    candidates.push(path.resolve(path.dirname(documentPath), rawToken));
+  }
+  if (workspaceRoot) {
+    candidates.push(path.resolve(workspaceRoot, rawToken));
+  }
+  for (const candidate of candidates) {
+    if (isExistingFile(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+class CommentDocumentLinkProvider {
+  async provideDocumentLinks(document) {
+    const folder =
+      vscode.workspace.getWorkspaceFolder(document.uri) ||
+      firstWorkspaceFolder();
+    const workspaceRoot = folder ? folder.uri.fsPath : undefined;
+    const documentPath = document.uri.fsPath;
+
+    let goroot = gorootOverride();
+    if (!goroot) {
+      try {
+        goroot = await tooling.getGoroot();
+      } catch {
+        goroot = undefined;
+      }
+    }
+
+    const links = [];
+    const lines = document.getText().split(/\r?\n/);
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+      const line = lines[lineIndex];
+      const commentStart = line.indexOf('//');
+      if (commentStart < 0) {
+        continue;
+      }
+      const commentText = line.slice(commentStart);
+      COMMENT_PATH_RE.lastIndex = 0;
+      let match;
+      while ((match = COMMENT_PATH_RE.exec(commentText)) !== null) {
+        const raw = match[0].replace(/[.,;:]+$/, '');
+        const resolved = resolveCommentTarget(
+          raw,
+          documentPath,
+          workspaceRoot,
+          goroot
+        );
+        if (!resolved) {
+          continue;
+        }
+        const startCol = commentStart + match.index;
+        const endCol = startCol + raw.length;
+        const range = new vscode.Range(lineIndex, startCol, lineIndex, endCol);
+        const link = new vscode.DocumentLink(range, vscode.Uri.file(resolved));
+        link.tooltip = `Open ${resolved}`;
+        links.push(link);
+      }
+    }
+    return links;
+  }
+}
+
 function workspaceCwds() {
   const folders = vscode.workspace.workspaceFolders || [];
   if (folders.length === 0) {
@@ -1036,6 +1125,10 @@ function activate(context) {
     vscode.languages.registerFoldingRangeProvider(
       selector,
       new AsmFoldingProvider()
+    ),
+    vscode.languages.registerDocumentLinkProvider(
+      [selector, goSelector],
+      new CommentDocumentLinkProvider()
     ),
     vscode.commands.registerCommand('goAsm.formatAll', formatAll),
     vscode.commands.registerCommand('goAsm.check', checkAll),

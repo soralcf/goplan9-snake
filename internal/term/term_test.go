@@ -12,55 +12,307 @@ import (
 	"time"
 )
 
-// sysWrite 测试说明（契约见 term.go 与 docs/2.2-CONTRACTS.md §4.2）：
-//   - 仅使用进程内 os.Pipe 与普通 fd，不写入真实终端。
-//   - 短写验证：阻塞管道的大块写入会由内核等待读端消费完再返回，外部无法观测到中间短写；
-//     TestSysWriteShortWrite 通过写满非阻塞管道后放出一小块空间，确定性地触发“先短写、再遇 EAGAIN”。
-//   - EINTR 与“单次写返回 0”无法从用户态稳定复现，标记为未实测，靠代码审查与契约覆盖。
+// ============================================================================
+// M2-01 sysWrite 单元测试
+//
+// 对照契约（见 term.go 与 docs/2.2-CONTRACTS.md §4.2），汇编实现需要覆盖 4 条主路径：
+//
+//  1. 入口防御（n <= 0）  ：直接返回 0，不触发 SVC，也不解引用 buf（见 TestSysWrite）
+//  2. 循环写入（短写续写）：单次 SVC 写入字节 k < rem 时，buf += k、rem -= k 继续循环，
+//                          全部写完后返回原始总长度 n（见 TestSysWrite / TestSysWriteShortWrite）
+//  3. 错误处理（Carry=1）：SVC 返回时若 Carry 置位（BCS），R0 为正 errno：
+//                          - 若 R0 == EINTR (4)，不改 buf/rem 原地重试；
+//                          - 其他 errno，取负返回 -errno（见 TestSysWriteErrors）
+//  4. 零字节保护（R0==0）：SVC 成功但返回 0 字节时，返回 -EIO (-5) 防止死循环
+//
+// 注：测试全部通过进程内 os.Pipe() 管道完成，不污染真实终端屏幕。
+// ============================================================================
+
+// TestSysWrite 验证正常写入与 n <= 0 边界。
+//
+// 对应汇编检查点：
+//   - 参数读取：n 是 int32，必须用有符号 MOVW 读取（不能用无符号 MOVWU）并用有符号比较（BLE），
+//     否则 n = -1 或 MinInt32 会被当成大正数送进内核，导致后面两条负数用例失败。
+//   - 返回值保存：循环过程中剩余字节数 rem 会递减到 0，但函数最终要返回“原始请求长度 n”，
+//     因此入口处需要保留一份原始 n（或在归零路径上先把 0 写入 ret+24(FP)）。
+//   - 1 MiB 大缓冲：macOS 管道默认容量为 64 KiB，一次 SVC 写不完 1 MiB，
+//     必须靠循环推进 buf 指针、扣减剩余长度才能通过 "large buffer across pipe capacity"。
+func TestSysWrite(t *testing.T) {
+	// 构造 1 MiB 递增规律数据，用于跨管道容量的大块写入测试。
+	large := make([]byte, 1<<20)
+	for i := range large {
+		large[i] = byte(i*31 + 7)
+	}
+
+	tests := []struct {
+		name     string
+		data     []byte // 输入切片（nil 表示向 sysWrite 传入空指针 buf = nil）
+		n        int32  // 请求写入的字节数
+		wantRet  int64  // 期望 sysWrite 的返回值
+		wantPipe []byte // 期望管道读端收到的数据（nil 表示管道中不应出现任何字节）
+	}{
+		// 常规：整段写入、只写前缀、单字节、1 MiB 跨管道容量（触发多次 SVC 循环）。
+		{"small buffer", []byte("hello"), 5, 5, []byte("hello")},
+		{"prefix of buffer", []byte("hello"), 3, 3, []byte("hel")},
+		{"single byte", []byte{0x42}, 1, 1, []byte{0x42}},
+		{"large buffer across pipe capacity", large, int32(len(large)), int64(len(large)), large},
+
+		// 精确边界：n == 0 时立即返回 0，且不能解引用 buf（传入 nil 也不会崩溃）。
+		{"zero length nil buffer", nil, 0, 0, nil},
+		{"zero length valid buffer", []byte("abc"), 0, 0, nil},
+
+		// 契约角落：n < 0 时同样返回 0；MinInt32 专门抓“误用 MOVWU / 无符号条件码”的 bug。
+		{"negative length writes nothing", []byte("abc"), -1, 0, nil},
+		{"min int32 length writes nothing", []byte("abc"), math.MinInt32, 0, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, wfd := newBlockingPipe(t)
+			buf := slicePtr(tt.data)
+
+			// 分支 A：期望不写入任何字节（n <= 0 用例）。
+			if tt.wantPipe == nil {
+				gotRet := sysWrite(wfd, buf, tt.n)
+				if gotRet != tt.wantRet {
+					t.Fatalf("sysWrite(fd=%d, n=%d) = %d, want %d", wfd, tt.n, gotRet, tt.wantRet)
+				}
+				assertPipeEmpty(t, r)
+				return
+			}
+
+			// 分支 B：期望写入 wantPipe。
+			// 先在后台启动读协程，防止写入量超过管道容量（64 KiB）时 sysWrite 阻塞等读端。
+			readCh := startAsyncRead(r, len(tt.wantPipe))
+			gotRet := sysWrite(wfd, buf, tt.n)
+			gotPipe := waitRead(t, readCh)
+
+			if gotRet != tt.wantRet {
+				t.Fatalf("sysWrite(fd=%d, n=%d) = %d, want %d", wfd, tt.n, gotRet, tt.wantRet)
+			}
+			if !bytes.Equal(gotPipe, tt.wantPipe) {
+				i := firstDiffIndex(gotPipe, tt.wantPipe)
+				t.Fatalf("pipe byte[%d] mismatch: got %#x, want %#x", i, gotPipe[i], tt.wantPipe[i])
+			}
+		})
+	}
+}
+
+// TestSysWriteRandom 使用固定随机种子（0x5eed）对拍 50 轮随机长度与随机内容。
+//
+// 目的：覆盖手写表格没穷举到的各种中间长度（0 ~ 200 KB），验证指针推进
+// （ADD R0, R20）与剩余字节扣减（SUB R0, R22）在多轮拼接后不会错位或漏字节。
+func TestSysWriteRandom(t *testing.T) {
+	const (
+		rounds = 50
+		maxLen = 200_000
+		seed   = 0x5eed
+	)
+
+	rnd := rand.New(rand.NewPCG(seed, seed))
+	for round := range rounds {
+		n := rnd.IntN(maxLen)
+		data := make([]byte, n)
+		for i := range data {
+			data[i] = byte(rnd.Uint32())
+		}
+
+		r, wfd := newBlockingPipe(t)
+		if n == 0 {
+			if got := sysWrite(wfd, nil, 0); got != 0 {
+				t.Fatalf("round %d (n=0): sysWrite = %d, want 0", round, got)
+			}
+			continue
+		}
+
+		readCh := startAsyncRead(r, n)
+		gotRet := sysWrite(wfd, &data[0], int32(n))
+		gotPipe := waitRead(t, readCh)
+
+		if gotRet != int64(n) {
+			t.Fatalf("round %d (n=%d): sysWrite = %d, want %d", round, n, gotRet, n)
+		}
+		if !bytes.Equal(gotPipe, data) {
+			i := firstDiffIndex(gotPipe, data)
+			t.Fatalf("round %d (n=%d): byte[%d] got %#x, want %#x",
+				round, n, i, gotPipe[i], data[i])
+		}
+	}
+}
+
+// TestSysWriteErrors 验证系统调用失败时的错误码转换契约。
+//
+// 对应汇编检查点：
+//   - Darwin arm64 执行 SVC $0x80 后，若出错会置位 PSTATE.C（Carry 标志，可用 BCS/BHS 捕获），
+//     此时 R0 存放的是正数 errno（如 EBADF=9、EAGAIN=35）。
+//   - 契约要求返回 -errno（如 -9、-35）：汇编需用 NEG R0, R0 取负后再写入 ret+24(FP)。
+//     如果忘了检查 Carry 直接把 R0 当成功字节数，或固定返回 -1，本测试会失败。
+func TestSysWriteErrors(t *testing.T) {
+	oneByte := []byte{0x42}
+
+	// 场景 1：传入非法负 fd（-1），内核直接返回 EBADF (9)，sysWrite 应返回 -9。
+	t.Run("invalid fd returns negative errno", func(t *testing.T) {
+		got := sysWrite(-1, &oneByte[0], 1)
+		if got != -int64(EBADF) {
+			t.Fatalf("sysWrite(fd=-1) = %d, want %d (-EBADF)", got, -int64(EBADF))
+		}
+	})
+
+	// 场景 2：写端 fd 已经关闭，写入时返回 -EBADF (-9)。
+	t.Run("closed fd returns negative errno", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer r.Close()
+
+		wfd := int32(w.Fd())
+		if err := w.Close(); err != nil {
+			t.Fatalf("close write end: %v", err)
+		}
+		if got := sysWrite(wfd, &oneByte[0], 1); got != -int64(EBADF) {
+			t.Fatalf("sysWrite(closed fd=%d) = %d, want %d (-EBADF)", wfd, got, -int64(EBADF))
+		}
+	})
+
+	// 场景 3：向只读端（管道读端 rfd）执行写入，内核返回 EBADF (9)，sysWrite 应返回 -9。
+	t.Run("read only fd returns negative errno", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer r.Close()
+		defer w.Close()
+
+		rfd := int32(r.Fd())
+		if got := sysWrite(rfd, &oneByte[0], 1); got != -int64(EBADF) {
+			t.Fatalf("sysWrite(read-only fd=%d) = %d, want %d (-EBADF)", rfd, got, -int64(EBADF))
+		}
+	})
+
+	// 场景 4：非阻塞管道被写满后再写 1 字节，内核返回 EAGAIN (35)，sysWrite 应返回 -35。
+	t.Run("full nonblocking pipe returns negative errno", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer r.Close()
+		defer w.Close()
+
+		wfd := int32(w.Fd())
+		if err := syscall.SetNonblock(int(wfd), true); err != nil {
+			t.Fatalf("SetNonblock: %v", err)
+		}
+		fillNonblockPipe(t, wfd)
+
+		if got := sysWrite(wfd, &oneByte[0], 1); got != -int64(EAGAIN) {
+			t.Fatalf("sysWrite(full pipe fd=%d) = %d, want %d (-EAGAIN)", wfd, got, -int64(EAGAIN))
+		}
+	})
+}
+
+// TestSysWriteShortWrite 确定性地构造一次“短写（Partial Write）”，验证汇编循环不会半途而废。
+//
+// 为什么要专门构造这个测试？
+//
+//	在普通阻塞管道上写小数据，内核一次 SVC 就能全部收下；只有当管道剩余空间小于请求长度时，
+//	单次 write 才会只写入一部分字节（短写）。
+//
+// 实验步骤：
+//  1. 把非阻塞管道彻底灌满（假设容量为 C 字节，里面全是 0x00），再从读端抽走 100 字节，
+//     此时管道里只剩 100 字节的空位。
+//  2. 调用 sysWrite 写入 4096 个 0xAB：
+//     - 第 1 轮 SVC：内核只能收下 100 个 0xAB（返回 R0 = 100）；
+//     - 汇编扣减剩余长度（4096 - 100 = 3996 > 0），推进指针并进入第 2 轮 SVC；
+//     - 第 2 轮 SVC：管道已满，内核置 Carry=1、R0=EAGAIN(35)，汇编返回 -35。
+//  3. 如果汇编没写循环（调一次 SVC 就直接返回 R0），这里会返回正数 +100 而不是 -35，测试立刻报错。
+func TestSysWriteShortWrite(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	// 步骤 1：将写端设为非阻塞并灌满 0x00，然后读走 shortRoom (100) 字节腾出固定空位。
+	wfd := int32(w.Fd())
+	if err := syscall.SetNonblock(int(wfd), true); err != nil {
+		t.Fatalf("SetNonblock: %v", err)
+	}
+	pipeCap := fillNonblockPipe(t, wfd)
+
+	drainedRoom := make([]byte, shortRoom)
+	if err := r.SetReadDeadline(time.Now().Add(testIODeadline)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	if _, err := io.ReadFull(r, drainedRoom); err != nil {
+		t.Fatalf("drain 100-byte room: %v", err)
+	}
+
+	// 步骤 2：请求写 4096 字节的 0xAB；期望第 1 轮短写成功后，第 2 轮遇到 EAGAIN 返回 -35。
+	payload := bytes.Repeat([]byte{0xAB}, 4096)
+	got := sysWrite(wfd, &payload[0], int32(len(payload)))
+	if got != -int64(EAGAIN) {
+		t.Fatalf("sysWrite after short write = %d, want %d (-EAGAIN); "+
+			"若返回了正数，说明第一次短写后没有继续循环", got, -int64(EAGAIN))
+	}
+
+	// 步骤 3：先把管道前段残余的 0x00 填充字节读光，再验证尾部确实写进了第 1 轮的 0xAB。
+	remainingZeros := make([]byte, pipeCap-shortRoom)
+	if err := r.SetReadDeadline(time.Now().Add(testIODeadline)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	if _, err := io.ReadFull(r, remainingZeros); err != nil {
+		t.Fatalf("drain remaining zero filler: %v", err)
+	}
+
+	if err := r.SetReadDeadline(time.Now().Add(tailReadWait)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	tail := make([]byte, len(payload))
+	n, err := r.Read(tail)
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read short-write tail: %v", err)
+	}
+	if n <= 0 || n > shortRoom {
+		t.Fatalf("short write landed %d bytes in pipe, want within [1, %d]", n, shortRoom)
+	}
+	for i := range n {
+		if tail[i] != 0xAB {
+			t.Fatalf("tail byte[%d] = %#x, want 0xab", i, tail[i])
+		}
+	}
+}
+
+// ============================================================================
+// 测试辅助函数（管道构造、后台异步读取与字节对比）
+// ============================================================================
 
 const (
-	testIODeadline = 5 * time.Second
-	shortRoom      = 100                    // 短写测试放出的管道空间（字节）
-	noOutputWait   = 100 * time.Millisecond // 断言“没有输出”的读超时
-	tailReadWait   = 500 * time.Millisecond // 短写后读取尾部字节的等待上限
+	testIODeadline = 5 * time.Second        // 单次管道读写的超时保护上限，防止汇编死循环时挂死测试
+	shortRoom      = 100                    // 短写测试中预先腾出的管道空位（字节）
+	noOutputWait   = 100 * time.Millisecond // 验证“无任何字节写入”时的读等待时间
+	tailReadWait   = 500 * time.Millisecond // 短写测试读取尾部字节的超时上限
 )
 
-type readResult struct {
+type asyncReadResult struct {
 	data []byte
 	err  error
 }
 
-// readExactly 在后台把 r 的 n 个字节读进新切片；配合 awaitRead 使用，
-// 避免大缓冲写入时管道写满、writer 与 reader 互相等待。
-func readExactly(r *os.File, n int) <-chan readResult {
-	ch := make(chan readResult, 1)
-	go func() {
-		buf := make([]byte, n)
-		_, err := io.ReadFull(r, buf)
-		ch <- readResult{data: buf, err: err}
-	}()
-	return ch
-}
-
-func awaitRead(t *testing.T, ch <-chan readResult) []byte {
-	t.Helper()
-	select {
-	case res := <-ch:
-		if res.err != nil {
-			t.Fatalf("reader: %v", res.err)
-		}
-		return res.data
-	case <-time.After(testIODeadline):
-		t.Fatal("reader timed out; sysWrite may be stuck or wrote fewer bytes than declared")
+// slicePtr 返回切片首字节指针；空切片或 nil 返回 nil。
+func slicePtr(b []byte) *byte {
+	if len(b) == 0 {
 		return nil
 	}
+	return &b[0]
 }
 
-// newPipe 返回读端和“阻塞模式”的写端 fd。
+// newBlockingPipe 创建一对管道，并返回读端 *os.File 与“阻塞模式”的写端 fd。
 //
-// os.Pipe 的 fd 默认是非阻塞 + runtime poller；File.Fd() 会把它切成阻塞
-// 模式，正好模拟产品里的 stdout。拿到 fd 后不要再调用 Fd()。
-func newPipe(t *testing.T) (*os.File, int32) {
+// 说明：Go 的 os.Pipe() 默认处于非阻塞模式（由 runtime poller 托管）；
+// 调用 w.Fd() 会由标准库自动将其切回操作系统默认的阻塞模式，与真实终端 stdout 行为一致。
+func newBlockingPipe(t *testing.T) (*os.File, int32) {
 	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -73,287 +325,83 @@ func newPipe(t *testing.T) (*os.File, int32) {
 	return r, int32(w.Fd())
 }
 
-// assertNoOutput 用读超时确认管道里没有字节。
-func assertNoOutput(t *testing.T, r *os.File) {
+// startAsyncRead 在后台启动协程，从 r 精确读取 n 个字节；配合 waitRead 取回结果。
+func startAsyncRead(r *os.File, n int) <-chan asyncReadResult {
+	ch := make(chan asyncReadResult, 1)
+	go func() {
+		buf := make([]byte, n)
+		_, err := io.ReadFull(r, buf)
+		ch <- asyncReadResult{data: buf, err: err}
+	}()
+	return ch
+}
+
+// waitRead 等待后台读协程完成，超时（5 秒）则直接判定失败，避免测试无限挂起。
+func waitRead(t *testing.T, ch <-chan asyncReadResult) []byte {
+	t.Helper()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("pipe reader failed: %v", res.err)
+		}
+		return res.data
+	case <-time.After(testIODeadline):
+		t.Fatal("pipe reader timed out: sysWrite 可能卡在循环中，或实际写入字节数少于请求值 n")
+		return nil
+	}
+}
+
+// assertPipeEmpty 断言管道读端在 noOutputWait 内读不到任何字节（用于 n <= 0 用例）。
+func assertPipeEmpty(t *testing.T, r *os.File) {
 	t.Helper()
 	if err := r.SetReadDeadline(time.Now().Add(noOutputWait)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
 	}
-	one := make([]byte, 1)
-	n, err := r.Read(one)
+	var one [1]byte
+	n, err := r.Read(one[:])
 	if err == nil {
-		t.Fatalf("unexpected output: read %d byte(s), first %#x", n, one[0])
+		t.Fatalf("expected no output, but read %d byte(s) (first=%#x)", n, one[0])
 	}
 	if !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("Read: %v, want deadline exceeded", err)
+		t.Fatalf("Read error = %v, want os.ErrDeadlineExceeded", err)
 	}
 }
 
-// TestSysWrite 钉住成功路径的返回值与字节内容。
-//
-// 期望内容直接来自输入切片（独立于被测函数）；前 3 个用例覆盖普通写入和
-// “只写前 n 个字节”，大缓冲用例跨越管道容量，要求实现循环处理短写。
-// n <= 0 的用例同时验证不访问 buf：nil 指针传入也不会崩。
-func TestSysWrite(t *testing.T) {
-	large := make([]byte, 1<<20)
-	for i := range large {
-		large[i] = byte(i*31 + 7)
-	}
-
-	tests := []struct {
-		name     string
-		data     []byte // nil 表示空指针
-		n        int32
-		wantRet  int64
-		wantPipe []byte
-		noReader bool // 期望没有任何输出，用读超时验证
-	}{
-		// 常规：整段、前缀、单字节，以及超过管道容量的缓冲。
-		{"small buffer", []byte("hello"), 5, 5, []byte("hello"), false},
-		{"prefix of buffer", []byte("hello"), 3, 3, []byte("hel"), false},
-		{"single byte", []byte{0x42}, 1, 1, []byte{0x42}, false},
-		{"large buffer across pipe capacity", large, int32(len(large)), int64(len(large)), large, false},
-
-		// 精确边界：n == 0 是空操作，合法指针和 nil 都必须安全。
-		{"zero length nil buffer", nil, 0, 0, nil, true},
-		{"zero length valid buffer", []byte("abc"), 0, 0, nil, true},
-
-		// 契约角落：负 n 覆盖符号判断；MinInt32 抓住把 n 当无符号数的写法。
-		{"negative length writes nothing", []byte("abc"), -1, 0, nil, true},
-		{"min int32 length writes nothing", []byte("abc"), math.MinInt32, 0, nil, true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r, wfd := newPipe(t)
-
-			if tt.noReader {
-				var buf *byte
-				if tt.data != nil {
-					buf = &tt.data[0]
-				}
-				if got := sysWrite(wfd, buf, tt.n); got != tt.wantRet {
-					t.Fatalf("sysWrite(fd=%d, n=%d) = %d, want %d", wfd, tt.n, got, tt.wantRet)
-				}
-				assertNoOutput(t, r)
-				return
-			}
-
-			ch := readExactly(r, len(tt.wantPipe))
-			buf := &tt.data[0]
-			gotRet := sysWrite(wfd, buf, tt.n)
-			gotPipe := awaitRead(t, ch)
-
-			if gotRet != tt.wantRet {
-				t.Fatalf("sysWrite(fd=%d, n=%d) = %d, want %d", wfd, tt.n, gotRet, tt.wantRet)
-			}
-			if !bytes.Equal(gotPipe, tt.wantPipe) {
-				i := firstDiff(gotPipe, tt.wantPipe)
-				t.Fatalf("pipe content at byte %d: got %#x, want %#x", i, gotPipe[i], tt.wantPipe[i])
-			}
-		})
-	}
-}
-
-// TestSysWriteRandom 用固定种子把随机长度/随机内容的写入与管道读回对拍。
-//
-// 长度含 0 和跨越管道容量的值；内容与长度都由固定种子生成，失败可复现。
-// 每轮都有 awaitRead 的超时上限，不会挂死。
-func TestSysWriteRandom(t *testing.T) {
-	const (
-		rounds = 50
-		maxLen = 200_000
-		seed   = 0x5eed
-	)
-
-	rnd := rand.New(rand.NewPCG(seed, seed))
-	for i := range rounds {
-		n := rnd.IntN(maxLen)
-		data := make([]byte, n)
-		for j := range data {
-			data[j] = byte(rnd.Uint32())
-		}
-
-		r, wfd := newPipe(t)
-		if n == 0 {
-			if got := sysWrite(wfd, nil, 0); got != 0 {
-				t.Fatalf("round %d n=0: got %d, want 0", i, got)
-			}
-			continue
-		}
-
-		ch := readExactly(r, n)
-		gotRet := sysWrite(wfd, &data[0], int32(n))
-		gotPipe := awaitRead(t, ch)
-
-		if gotRet != int64(n) {
-			t.Fatalf("round %d n=%d: sysWrite = %d, want %d", i, n, gotRet, n)
-		}
-		if !bytes.Equal(gotPipe, data) {
-			j := firstDiff(gotPipe, data)
-			t.Fatalf("round %d n=%d: first mismatch at byte %d: got %#x, want %#x",
-				i, n, j, gotPipe[j], data[j])
-		}
-	}
-}
-
-// TestSysWriteErrors 钉住错误编码：失败返回负 errno，而不是 -1 或正数。
-func TestSysWriteErrors(t *testing.T) {
-	buf := []byte{0x42}
-
-	t.Run("invalid fd returns negative errno", func(t *testing.T) {
-		if got := sysWrite(-1, &buf[0], 1); got != -int64(EBADF) {
-			t.Fatalf("sysWrite(fd=-1) = %d, want %d (-EBADF)", got, -int64(EBADF))
-		}
-	})
-
-	t.Run("closed fd returns negative errno", func(t *testing.T) {
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatalf("os.Pipe: %v", err)
-		}
-		defer r.Close()
-		wfd := int32(w.Fd())
-		if err := w.Close(); err != nil {
-			t.Fatalf("close write end: %v", err)
-		}
-		if got := sysWrite(wfd, &buf[0], 1); got != -int64(EBADF) {
-			t.Fatalf("sysWrite(closed fd=%d) = %d, want %d (-EBADF)", wfd, got, -int64(EBADF))
-		}
-	})
-
-	t.Run("read only fd returns negative errno", func(t *testing.T) {
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatalf("os.Pipe: %v", err)
-		}
-		defer w.Close()
-		rfd := int32(r.Fd())
-		defer r.Close()
-		if got := sysWrite(rfd, &buf[0], 1); got != -int64(EBADF) {
-			t.Fatalf("sysWrite(read end fd=%d) = %d, want %d (-EBADF)", rfd, got, -int64(EBADF))
-		}
-	})
-
-	t.Run("full nonblocking pipe returns negative errno", func(t *testing.T) {
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatalf("os.Pipe: %v", err)
-		}
-		defer r.Close()
-		defer w.Close()
-		wfd := int32(w.Fd())
-		if err := syscall.SetNonblock(int(wfd), true); err != nil {
-			t.Fatalf("SetNonblock: %v", err)
-		}
-		fillPipe(t, wfd)
-		if got := sysWrite(wfd, &buf[0], 1); got != -int64(EAGAIN) {
-			t.Fatalf("sysWrite(full pipe fd=%d) = %d, want %d (-EAGAIN)", wfd, got, -int64(EAGAIN))
-		}
-	})
-}
-
-// TestSysWriteShortWrite 制造一次确定的短写，确认实现会继续循环而不是
-// 把第一次的部分写入当成完成。
-//
-// 步骤：写满非阻塞管道 → 放出一小块空间 → 调用 sysWrite 写 4096 字节。
-// 第一次 write 只能写入放出的那块，第二次因没有空间返回 EAGAIN；按契约
-// 最终返回 -EAGAIN。若实现只调用一次 write 就返回，结果是正数而不是负数，
-// 本用例会红；若实现继续循环，管道尾部会多出那部分写入的字节。
-func TestSysWriteShortWrite(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	defer r.Close()
-	defer w.Close()
-
-	wfd := int32(w.Fd())
-	if err := syscall.SetNonblock(int(wfd), true); err != nil {
-		t.Fatalf("SetNonblock: %v", err)
-	}
-	filled := fillPipe(t, wfd)
-
-	// 读走 shortRoom 个填充字节，给下一次写入留下恰好这么多空间。
-	room := make([]byte, shortRoom)
-	if err := r.SetReadDeadline(time.Now().Add(testIODeadline)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	if _, err := io.ReadFull(r, room); err != nil {
-		t.Fatalf("drain room: %v", err)
-	}
-
-	buf := bytes.Repeat([]byte{0xAB}, 4096)
-	if got := sysWrite(wfd, &buf[0], int32(len(buf))); got != -int64(EAGAIN) {
-		t.Fatalf("short write then full pipe: got %d, want %d (-EAGAIN); "+
-			"a one-shot write would return a positive count", got, -int64(EAGAIN))
-	}
-
-	// 先读走剩余的填充字节（全 0），管道里剩下的就是短写写进去的 0xAB。
-	filler := make([]byte, filled-shortRoom)
-	if err := r.SetReadDeadline(time.Now().Add(testIODeadline)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	if _, err := io.ReadFull(r, filler); err != nil {
-		t.Fatalf("drain filler: %v", err)
-	}
-
-	if err := r.SetReadDeadline(time.Now().Add(tailReadWait)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	tail := make([]byte, len(buf))
-	n, err := r.Read(tail)
-	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("read tail: %v", err)
-	}
-	if n == 0 {
-		t.Fatalf("short write wrote nothing before failing; want between 1 and %d bytes", shortRoom)
-	}
-	if n >= len(buf) {
-		t.Fatalf("wrote all %d bytes; want a short write of at most %d bytes", n, shortRoom)
-	}
-	for i := range n {
-		if tail[i] != 0xAB {
-			t.Fatalf("tail byte %d = %#x, want 0xab", i, tail[i])
-		}
-	}
-}
-
-// fillPipe 把非阻塞写端填到 EAGAIN，返回管道容量（已写入的字节数）。
-// 循环有上限，避免 EAGAIN 没有出现时挂死。
-func fillPipe(t *testing.T, fd int32) int {
+// fillNonblockPipe 向非阻塞写端持续灌入 0x00 直到触发 EAGAIN，返回灌入的总字节数（即管道容量）。
+func fillNonblockPipe(t *testing.T, fd int32) int {
 	t.Helper()
-	chunk := make([]byte, 4096)
-	total := 0
-	for total <= 1<<20 {
-		n, err := syscall.Write(int(fd), chunk)
+	zeros := make([]byte, 4096)
+	filled := 0
+	for filled <= 1<<20 {
+		n, err := syscall.Write(int(fd), zeros)
 		if err == syscall.EAGAIN {
-			if total == 0 {
-				t.Fatalf("pipe reports full before accepting any bytes")
+			if filled == 0 {
+				t.Fatalf("pipe reported full before accepting any bytes")
 			}
-			return total
+			return filled
 		}
 		if err != nil {
-			t.Fatalf("fill pipe after %d bytes: %v", total, err)
+			t.Fatalf("fill pipe after %d bytes: %v", filled, err)
 		}
 		if n == 0 {
-			t.Fatalf("fill pipe: zero-length write at %d bytes", total)
+			t.Fatalf("fill pipe: zero-length write at %d bytes", filled)
 		}
-		total += n
+		filled += n
 	}
-	t.Fatalf("pipe did not fill after %d bytes", total)
+	t.Fatalf("pipe did not fill after %d bytes", filled)
 	return 0
 }
 
-// firstDiff 返回两段字节首个不同处的下标；相等时返回 -1。
-func firstDiff(got, want []byte) int {
-	for i := range min(len(got), len(want)) {
+// firstDiffIndex 返回两个切片首个不相等字节的下标；完全相同时返回 -1。
+func firstDiffIndex(got, want []byte) int {
+	limit := min(len(got), len(want))
+	for i := range limit {
 		if got[i] != want[i] {
 			return i
 		}
 	}
 	if len(got) != len(want) {
-		return min(len(got), len(want))
+		return limit
 	}
 	return -1
 }
