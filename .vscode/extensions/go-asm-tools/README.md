@@ -34,7 +34,7 @@
   - `#include "textflag.h"` → `$GOROOT/pkg/include/textflag.h`（不存在时回退到 `$GOROOT/src/runtime/textflag.h`）。
   - `NOSPLIT`、`DUPOK`、`RODATA`、`GO_ARGS`、`NO_LOCAL_POINTERS` 等宏 → 对应头文件中的 `#define` 行。
   - 当前文件里的 label 定义。
-  - `.go` 与 `.s` 注释里的本地文档及源码路径（如 `docs/2.2-CONTRACTS.md`、`term_darwin_arm64.s`、`internal/consts/consts.go`、`$GOROOT/src/syscall/zsysnum_darwin_arm64.go`）支持 `Cmd+Click` 直接跳转打开。
+  - `.go` 与 `.s` 注释里的本地文件及源码路径（如 `README.md`、`cmd/refsnake/main.go`、`term_darwin_arm64.s`、`internal/consts/consts.go`、`$GOROOT/src/syscall/zsysnum_darwin_arm64.go`）支持 `Cmd+Click` 直接跳转打开。
 - **Hover**：宏上方官方注释、`#define` 行和定义位置；寄存器、常用指令和伪指令的说明；`MOVD.P`/`MOVD.W` 这类带后缀的助记符按整个 token 悬停，单独显示后/前索引 load/store 语法。
 - **Outline / 面包屑**：自动列出 `TEXT`、`DATA`、`GLOBL` 符号。
 - **代码折叠**：按 `TEXT` 函数折叠。

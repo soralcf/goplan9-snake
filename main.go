@@ -1,11 +1,7 @@
 package main
 
-import (
-	"fmt"
-
-	"goplan9snake/internal/arith"
-)
+import "goplan9snake/internal/game"
 
 func main() {
-	fmt.Println(arith.Add(1, 1))
+	game.Run()
 }
